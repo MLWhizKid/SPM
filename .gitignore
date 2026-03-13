@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pth
+*.pt
+
+model/
+predictions/
+runs/
+_tmp/
+original_repo/
+_paper_extract.txt
+
+.idea/
+.vscode/

@@ -1,0 +1,14 @@
+torch
+torchvision
+numpy
+scipy
+SimpleITK
+medpy
+ml-collections
+monai
+opencv-python
+tensorboardX
+tqdm
+h5py
+openpyxl
+wandb
