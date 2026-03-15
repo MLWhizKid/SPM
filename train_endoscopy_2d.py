@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,26 @@ def parse_args():
     parser.add_argument("--out_dir", type=str, default="./runs/endoscopy_fold1")
     parser.add_argument("--img_size", type=int, nargs=2, default=[384, 640], metavar=("H", "W"))
     parser.add_argument("--context_frames", type=int, default=3, help="odd number of neighboring RGB frames to stack")
+    parser.add_argument(
+        "--context_source",
+        type=str,
+        default="labeled",
+        choices=["labeled", "5fps"],
+        help="where to source neighboring context frames from",
+    )
+    parser.add_argument(
+        "--context_fps_dir_name",
+        type=str,
+        default="Extracted_video_frames_5FPS",
+        help="dense frame directory under data_root used when context_source=5fps",
+    )
+    parser.add_argument(
+        "--context_edge_mode",
+        type=str,
+        default="pad",
+        choices=["pad", "strict"],
+        help="how to handle sequence boundaries when context_source=5fps",
+    )
     parser.add_argument("--num_classes", type=int, default=3)
     parser.add_argument("--label_map", type=str, default="0:0,120:1,240:2")
     parser.add_argument("--class_names", type=str, default="background,sella,clival_recess")
@@ -139,6 +160,20 @@ def seed_everything(seed: int, deterministic: bool) -> None:
     torch.cuda.manual_seed_all(seed)
     cudnn.deterministic = bool(deterministic)
     cudnn.benchmark = not bool(deterministic)
+
+
+def get_current_git_branch() -> str:
+    try:
+        result = subprocess.run(
+            ["git", "branch", "--show-current"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        branch = str(result.stdout).strip()
+        return branch or "unknown"
+    except Exception:
+        return "unknown"
 
 
 def build_logger(out_dir: Path) -> logging.Logger:
@@ -415,6 +450,10 @@ def flatten_metrics(prefix: str, stats: dict[str, float]) -> dict[str, float]:
     return {f"{prefix}/{key}": float(value) for key, value in stats.items()}
 
 
+def sanitize_metric_key(metric_key: str) -> str:
+    return str(metric_key).strip().replace("/", "_")
+
+
 def write_epoch_metrics_csv(out_dir: Path, history: list[dict[str, Any]]) -> None:
     rows = []
     fieldnames: list[str] = []
@@ -466,6 +505,7 @@ def init_wandb_run(
     out_dir: Path,
     config_dump: dict[str, Any],
     class_names: list[str],
+    branch_name: str,
 ) -> Any | None:
     if not bool(args.use_wandb) or str(args.wandb_mode).strip().lower() == "disabled":
         return None
@@ -483,7 +523,7 @@ def init_wandb_run(
         config=config_dump,
         tags=tags,
     )
-    run.config.update({"class_names": class_names, "branch": "codex/2d-spm-endoscopy"}, allow_val_change=True)
+    run.config.update({"class_names": class_names, "branch": branch_name}, allow_val_change=True)
     return run
 
 
@@ -621,6 +661,7 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     logger = build_logger(out_dir)
+    branch_name = get_current_git_branch()
 
     seed_everything(int(args.seed), bool(args.deterministic))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -631,6 +672,9 @@ def main():
         split="train",
         out_size=tuple(int(v) for v in args.img_size),
         temporal_context=int(args.context_frames),
+        context_source=args.context_source,
+        context_fps_dir_name=args.context_fps_dir_name,
+        context_edge_mode=args.context_edge_mode,
         label_map=args.label_map,
         ignore_outside_fov=bool(args.ignore_outside_fov),
         ignore_index=int(args.ignore_index),
@@ -643,6 +687,9 @@ def main():
         split="val",
         out_size=tuple(int(v) for v in args.img_size),
         temporal_context=int(args.context_frames),
+        context_source=args.context_source,
+        context_fps_dir_name=args.context_fps_dir_name,
+        context_edge_mode=args.context_edge_mode,
         label_map=args.label_map,
         ignore_outside_fov=bool(args.ignore_outside_fov),
         ignore_index=int(args.ignore_index),
@@ -745,18 +792,21 @@ def main():
         out_dir=out_dir,
         config_dump=config_dump,
         class_names=args.class_names,
+        branch_name=branch_name,
     )
     mask_class_labels = build_mask_class_labels(args.class_names, ignore_index=int(args.ignore_index))
     fg_suffixes = [get_metric_suffix(idx, class_names=args.class_names) for idx in range(1, int(args.num_classes))]
 
-    logger.info(f"Branch: codex/2d-spm-endoscopy")
+    logger.info(f"Branch: {branch_name}")
     logger.info(f"Device: {device}")
     logger.info(f"Train samples: {len(train_set)} | Val samples: {len(val_set)}")
     logger.info(
-        "Input: img_size=%s context_frames=%d in_channels=%d ignore_outside_fov=%d",
+        "Input: img_size=%s context_frames=%d in_channels=%d context_source=%s edge_mode=%s ignore_outside_fov=%d",
         tuple(int(v) for v in args.img_size),
         int(args.context_frames),
         int(train_set.in_channels),
+        str(args.context_source),
+        str(args.context_edge_mode),
         int(args.ignore_outside_fov),
     )
     logger.info(f"Label map: {args.label_map}")
@@ -771,10 +821,27 @@ def main():
         str(args.wandb_run_name).strip() or f"endo2d_fold{int(args.fold)}_ctx{int(args.context_frames)}",
     )
 
-    best_score = -1.0
-    best_epoch = 0
-    best_metrics: dict[str, float] = {}
-    best_visuals: list[dict[str, Any]] = []
+    primary_metric = "mean_fg_iou"
+    aux_best_metrics = []
+    if len(fg_suffixes) > 0:
+        aux_best_metrics.append(f"iou_{fg_suffixes[0]}")
+    if len(fg_suffixes) > 1:
+        aux_best_metrics.append(f"iou_{fg_suffixes[1]}")
+    tracked_best_metrics = [primary_metric, *aux_best_metrics]
+    best_trackers: dict[str, dict[str, Any]] = {}
+    for metric_key in tracked_best_metrics:
+        sanitized = sanitize_metric_key(metric_key)
+        suffix = "epoch" if metric_key == primary_metric else f"{sanitized}_epoch"
+        checkpoint_name = "best_model.pth" if metric_key == primary_metric else f"best_model_{sanitized}.pth"
+        best_trackers[metric_key] = {
+            "score": -1.0,
+            "epoch": 0,
+            "metrics": {},
+            "visuals": [],
+            "checkpoint_name": checkpoint_name,
+            "visual_tag": f"best_{suffix}",
+            "summary_prefix": f"best_{sanitized}",
+        }
     worst_score = float("inf")
     worst_epoch = 0
     worst_metrics: dict[str, float] = {}
@@ -884,23 +951,27 @@ def main():
                 "optimizer": optimizer.state_dict(),
                 "args": config_dump,
                 "val_mean_fg_iou": float(val_stats["mean_fg_iou"]),
+                **{f"val_{metric_key}": float(val_stats.get(metric_key, 0.0)) for metric_key in tracked_best_metrics},
             }
             torch.save(payload, out_dir / "last_model.pth")
 
-            is_best = float(val_stats["mean_fg_iou"]) > best_score
-            if is_best:
-                best_score = float(val_stats["mean_fg_iou"])
-                best_epoch = epoch
-                best_metrics = {key: float(value) for key, value in val_stats.items()}
-                best_visuals = list(val_visuals)
-                torch.save(payload, out_dir / "best_model.pth")
-                if bool(args.save_epoch_visuals) and best_visuals:
+            for metric_key, tracker in best_trackers.items():
+                current_score = float(val_stats.get(metric_key, 0.0))
+                is_best_for_metric = current_score > float(tracker["score"])
+                if not is_best_for_metric:
+                    continue
+                tracker["score"] = current_score
+                tracker["epoch"] = epoch
+                tracker["metrics"] = {key: float(value) for key, value in val_stats.items()}
+                tracker["visuals"] = list(val_visuals)
+                torch.save(payload, out_dir / str(tracker["checkpoint_name"]))
+                if bool(args.save_epoch_visuals) and tracker["visuals"]:
                     save_epoch_visuals(
                         out_dir=out_dir,
-                        tag="best_epoch",
-                        epoch=best_epoch,
-                        epoch_metrics=best_metrics,
-                        visuals=best_visuals,
+                        tag=str(tracker["visual_tag"]),
+                        epoch=int(tracker["epoch"]),
+                        epoch_metrics=tracker["metrics"],
+                        visuals=tracker["visuals"],
                         context_frames=int(args.context_frames),
                         class_names=args.class_names,
                         ignore_index=int(args.ignore_index),
@@ -928,12 +999,17 @@ def main():
                     )
 
             if wandb_run is not None:
+                primary_best = best_trackers[primary_metric]
                 log_payload = {
                     "epoch": epoch,
                     "lr": lr_value,
-                    "best/epoch": best_epoch,
-                    "best/val_mean_fg_iou": float(best_score),
+                    "best/epoch": int(primary_best["epoch"]),
+                    "best/val_mean_fg_iou": float(primary_best["score"]),
                 }
+                for metric_key, tracker in best_trackers.items():
+                    sanitized = sanitize_metric_key(metric_key)
+                    log_payload[f"best/{sanitized}_epoch"] = int(tracker["epoch"])
+                    log_payload[f"best/{sanitized}"] = float(tracker["score"])
                 log_payload.update(flatten_metrics("train", train_stats))
                 log_payload.update(flatten_metrics("val", val_stats))
                 if val_visuals:
@@ -944,11 +1020,19 @@ def main():
                         ignore_index=int(args.ignore_index),
                     )
                 wandb_run.log(log_payload, step=epoch)
-                wandb_run.summary["best_epoch"] = int(best_epoch)
-                wandb_run.summary["best_val_mean_fg_iou"] = float(best_score)
-                for key, value in best_metrics.items():
-                    wandb_run.summary[f"best_val_{key}"] = float(value)
+                wandb_run.summary["best_epoch"] = int(primary_best["epoch"])
+                wandb_run.summary["best_val_mean_fg_iou"] = float(primary_best["score"])
+                for metric_key, tracker in best_trackers.items():
+                    sanitized = sanitize_metric_key(metric_key)
+                    wandb_run.summary[f"best_{sanitized}_epoch"] = int(tracker["epoch"])
+                    wandb_run.summary[f"best_{sanitized}"] = float(tracker["score"])
+                    for key, value in dict(tracker["metrics"]).items():
+                        wandb_run.summary[f"best_{sanitized}_val_{key}"] = float(value)
 
+        primary_best = best_trackers[primary_metric]
+        best_epoch = int(primary_best["epoch"])
+        best_score = float(primary_best["score"])
+        best_metrics = {key: float(value) for key, value in dict(primary_best["metrics"]).items()}
         summary = {
             "best_epoch": best_epoch,
             "best_mean_fg_iou": best_score,
@@ -956,12 +1040,21 @@ def main():
             "worst_mean_fg_iou": worst_score,
             **{f"best_{key}": value for key, value in best_metrics.items()},
             **{f"worst_{key}": value for key, value in worst_metrics.items()},
-            "history": history,
         }
+        for metric_key, tracker in best_trackers.items():
+            sanitized = sanitize_metric_key(metric_key)
+            summary[f"best_{sanitized}_epoch"] = int(tracker["epoch"])
+            summary[f"best_{sanitized}"] = float(tracker["score"])
+            for key, value in dict(tracker["metrics"]).items():
+                summary[f"best_{sanitized}_{key}"] = float(value)
+        summary["history"] = history
         (out_dir / "history.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         write_epoch_metrics_csv(out_dir=out_dir, history=history)
         write_run_summary_csv(out_dir=out_dir, summary=summary)
         logger.info("Best val mean_fg_iou=%.4f at epoch %d", best_score, best_epoch)
+        for metric_key in aux_best_metrics:
+            tracker = best_trackers[metric_key]
+            logger.info("Best %s=%.4f at epoch %d", metric_key, float(tracker["score"]), int(tracker["epoch"]))
         logger.info("Worst val mean_fg_iou=%.4f at epoch %d", worst_score, worst_epoch)
     finally:
         if wandb_run is not None:

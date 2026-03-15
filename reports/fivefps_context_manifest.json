@@ -1,0 +1,41 @@
+{
+  "summary": {
+    "total_labeled_frames": 635,
+    "total_frames_with_masks": 635,
+    "usable_for_ctx3_sequence": 571,
+    "usable_for_ctx5_sequence": 571,
+    "usable_for_exact_pm5": 474,
+    "usable_for_exact_pm10": 483,
+    "status_counts": {
+      "usable_for_ctx5": 571,
+      "sequence_tail_missing_future_context": 64
+    }
+  },
+  "examples": {
+    "ctx5_first_10": [
+      "001_0043187.png",
+      "001_0043212.png",
+      "001_0043237.png",
+      "001_0043262.png",
+      "001_0043287.png",
+      "001_0043312.png",
+      "001_0043337.png",
+      "001_0043362.png",
+      "001_0043387.png",
+      "006_0005200.png"
+    ],
+    "ctx3_only_first_10": [],
+    "unusable_first_10": [
+      "001_0043412.png",
+      "006_0005425.png",
+      "007_0018237.png",
+      "009_0014037.png",
+      "014_0010825.png",
+      "017_0019682.png",
+      "018_0013436.png",
+      "021_0037996.png",
+      "023_0005511.png",
+      "024_0008158.png"
+    ]
+  }
+}

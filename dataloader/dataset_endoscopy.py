@@ -213,6 +213,9 @@ class EndoscopyFoldDataset(Dataset):
         split: str,
         out_size: tuple[int, int] = (384, 640),
         temporal_context: int = 1,
+        context_source: str = "labeled",
+        context_fps_dir_name: str = "Extracted_video_frames_5FPS",
+        context_edge_mode: str = "pad",
         label_map: dict[int, int] | None = None,
         ignore_outside_fov: bool = True,
         ignore_index: int = 255,
@@ -224,6 +227,9 @@ class EndoscopyFoldDataset(Dataset):
         self.split = str(split).strip().lower()
         self.out_size = (int(out_size[0]), int(out_size[1]))
         self.temporal_context = int(temporal_context)
+        self.context_source = str(context_source).strip().lower()
+        self.context_fps_dir_name = str(context_fps_dir_name).strip()
+        self.context_edge_mode = str(context_edge_mode).strip().lower()
         self.label_map = dict(label_map or {0: 0, 120: 1, 240: 2})
         self.ignore_outside_fov = bool(ignore_outside_fov)
         self.ignore_index = int(ignore_index)
@@ -232,12 +238,20 @@ class EndoscopyFoldDataset(Dataset):
 
         if self.temporal_context < 1 or self.temporal_context % 2 == 0:
             raise ValueError("temporal_context must be an odd integer >= 1")
+        if self.context_source not in {"labeled", "5fps"}:
+            raise ValueError("context_source must be one of: labeled, 5fps")
+        if self.context_edge_mode not in {"pad", "strict"}:
+            raise ValueError("context_edge_mode must be one of: pad, strict")
 
         self.image_root = self.data_root / "images" / "labeled_images"
         self.mask_root = self.data_root / "masks_sella_clival_recess"
+        self.context_image_root = (
+            self.image_root if self.context_source == "labeled" else self.data_root / self.context_fps_dir_name
+        )
         self.split_file = _find_split_file(self.data_root, self.fold, self.split)
         self.samples = self._build_samples()
         self.context_map = self._build_context_map()
+        self.samples = [sample for sample in self.samples if sample["case_name"] in self.context_map]
         self.num_classes = max(self.label_map.values()) + 1
         self.in_channels = 3 * self.temporal_context
 
@@ -264,6 +278,12 @@ class EndoscopyFoldDataset(Dataset):
         return samples
 
     def _build_context_map(self) -> dict[str, list[Path]]:
+        if self.context_source == "5fps":
+            return self._build_dense_context_map()
+
+        return self._build_labeled_context_map()
+
+    def _build_labeled_context_map(self) -> dict[str, list[Path]]:
         groups: dict[str, list[dict]] = defaultdict(list)
         for sample in self.samples:
             groups[sample["prefix"]].append(sample)
@@ -279,6 +299,46 @@ class EndoscopyFoldDataset(Dataset):
                     ctx_index = min(max(index + offset, 0), len(group) - 1)
                     ctx.append(group[ctx_index]["image_path"])
                 context_map[sample["case_name"]] = ctx
+        return context_map
+
+    def _build_dense_context_map(self) -> dict[str, list[Path]]:
+        dense_groups: dict[str, list[tuple[int, Path]]] = defaultdict(list)
+        for image_path in sorted(self.context_image_root.glob("*.png")):
+            prefix, frame_idx = _parse_case_name(image_path.name)
+            dense_groups[prefix].append((frame_idx, image_path))
+        for group in dense_groups.values():
+            group.sort(key=lambda item: item[0])
+
+        dense_index_map: dict[str, dict[int, int]] = {}
+        for prefix, group in dense_groups.items():
+            dense_index_map[prefix] = {frame_idx: idx for idx, (frame_idx, _) in enumerate(group)}
+
+        context_map: dict[str, list[Path]] = {}
+        half = self.temporal_context // 2
+        for sample in self.samples:
+            prefix = sample["prefix"]
+            frame_idx = sample["frame_idx"]
+            if prefix not in dense_groups or frame_idx not in dense_index_map[prefix]:
+                continue
+
+            group = dense_groups[prefix]
+            center_index = dense_index_map[prefix][frame_idx]
+            if self.context_edge_mode == "strict":
+                if center_index - half < 0 or center_index + half >= len(group):
+                    continue
+
+            ctx: list[Path] = []
+            for offset in range(-half, half + 1):
+                ctx_index = center_index + offset
+                if self.context_edge_mode == "pad":
+                    ctx_index = min(max(ctx_index, 0), len(group) - 1)
+                elif ctx_index < 0 or ctx_index >= len(group):
+                    ctx = []
+                    break
+                ctx.append(group[ctx_index][1])
+            if ctx:
+                context_map[sample["case_name"]] = ctx
+
         return context_map
 
     def __len__(self) -> int:
