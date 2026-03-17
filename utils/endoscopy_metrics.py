@@ -54,6 +54,79 @@ class MaskedDiceLoss(nn.Module):
         return 1.0 - dice.mean()
 
 
+class BoundaryLoss(nn.Module):
+    def __init__(
+        self,
+        num_classes: int,
+        ignore_index: int = 255,
+        include_background: bool = False,
+        theta0: int = 3,
+        theta: int = 5,
+        smooth: float = 1e-6,
+        class_weights: torch.Tensor | None = None,
+    ):
+        super().__init__()
+        self.num_classes = int(num_classes)
+        self.ignore_index = int(ignore_index)
+        self.include_background = bool(include_background)
+        self.theta0 = int(theta0)
+        self.theta = int(theta)
+        self.smooth = float(smooth)
+        if class_weights is not None:
+            self.register_buffer("class_weights", class_weights.float().clone())
+        else:
+            self.class_weights = None
+
+    def _boundary_map(self, tensor: torch.Tensor, kernel_size: int) -> torch.Tensor:
+        pad = max(int(kernel_size) // 2, 0)
+        inv = 1.0 - tensor
+        boundary = F.max_pool2d(inv, kernel_size=int(kernel_size), stride=1, padding=pad) - inv
+        return boundary.clamp_min(0.0)
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        probs = torch.softmax(logits, dim=1)
+        valid = (target != self.ignore_index).unsqueeze(1).float()
+        safe_target = target.clone()
+        safe_target[target == self.ignore_index] = 0
+        target_one_hot = F.one_hot(safe_target, num_classes=self.num_classes).permute(0, 3, 1, 2).float()
+
+        probs = probs * valid
+        target_one_hot = target_one_hot * valid
+        if not self.include_background:
+            probs = probs[:, 1:]
+            target_one_hot = target_one_hot[:, 1:]
+
+        pred_boundary = self._boundary_map(probs, kernel_size=self.theta0)
+        target_boundary = self._boundary_map(target_one_hot, kernel_size=self.theta0)
+
+        pred_boundary_ext = F.max_pool2d(
+            pred_boundary,
+            kernel_size=int(self.theta),
+            stride=1,
+            padding=max(int(self.theta) // 2, 0),
+        )
+        target_boundary_ext = F.max_pool2d(
+            target_boundary,
+            kernel_size=int(self.theta),
+            stride=1,
+            padding=max(int(self.theta) // 2, 0),
+        )
+
+        dims = (0, 2, 3)
+        precision = (pred_boundary * target_boundary_ext).sum(dims) / pred_boundary.sum(dims).clamp_min(self.smooth)
+        recall = (pred_boundary_ext * target_boundary).sum(dims) / target_boundary.sum(dims).clamp_min(self.smooth)
+        bf1 = (2.0 * precision * recall + self.smooth) / (precision + recall + self.smooth)
+
+        if self.class_weights is not None:
+            weights = self.class_weights
+            if not self.include_background:
+                weights = weights[1:]
+            weights = weights.to(device=bf1.device, dtype=bf1.dtype)
+            weights = weights / weights.sum().clamp_min(1e-8)
+            return 1.0 - torch.sum(bf1 * weights)
+        return 1.0 - bf1.mean()
+
+
 def sanitize_metric_suffix(name: str) -> str:
     name = re.sub(r"[^0-9a-zA-Z]+", "_", str(name).strip().lower())
     name = name.strip("_")

@@ -22,6 +22,7 @@ from tqdm.auto import tqdm
 from dataloader.dataset_endoscopy import IMAGENET_MEAN, IMAGENET_STD, EndoscopyFoldDataset
 from networks.Endoscopy2D.spm2d_resnet import EndoscopySPMNet
 from utils.endoscopy_metrics import (
+    BoundaryLoss,
     MaskedDiceLoss,
     get_metric_suffix,
     prior_diversity_loss,
@@ -48,6 +49,12 @@ def parse_args():
     )
     parser.add_argument("--fold", type=int, default=1, choices=[1, 2, 3, 4, 5])
     parser.add_argument("--out_dir", type=str, default="./runs/endoscopy_fold1")
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default="",
+        help="path to a checkpoint (typically last_model.pth) to continue training from",
+    )
     parser.add_argument("--img_size", type=int, nargs=2, default=[384, 640], metavar=("H", "W"))
     parser.add_argument("--context_frames", type=int, default=3, help="odd number of neighboring RGB frames to stack")
     parser.add_argument(
@@ -87,6 +94,9 @@ def parse_args():
     parser.add_argument("--eta_min", type=float, default=5e-6)
     parser.add_argument("--ce_lambda", type=float, default=1.0)
     parser.add_argument("--dice_lambda", type=float, default=1.0)
+    parser.add_argument("--bdl_lambda", type=float, default=0.0)
+    parser.add_argument("--bdl_theta0", type=int, default=3)
+    parser.add_argument("--bdl_theta", type=int, default=5)
     parser.add_argument("--prior_diversity_lambda", type=float, default=1e-3)
     parser.add_argument("--ce_weights", type=str, default="")
     parser.add_argument("--auto_ce_weights", type=int, default=1)
@@ -189,6 +199,105 @@ def build_logger(out_dir: Path) -> logging.Logger:
     logger.addHandler(file_handler)
     logger.addHandler(stream_handler)
     return logger
+
+
+def build_best_trackers(tracked_best_metrics: list[str], primary_metric: str) -> dict[str, dict[str, Any]]:
+    best_trackers: dict[str, dict[str, Any]] = {}
+    for metric_key in tracked_best_metrics:
+        sanitized = sanitize_metric_key(metric_key)
+        suffix = "epoch" if metric_key == primary_metric else f"{sanitized}_epoch"
+        checkpoint_name = "best_model.pth" if metric_key == primary_metric else f"best_model_{sanitized}.pth"
+        best_trackers[metric_key] = {
+            "score": -1.0,
+            "epoch": 0,
+            "metrics": {},
+            "visuals": [],
+            "checkpoint_name": checkpoint_name,
+            "visual_tag": f"best_{suffix}",
+            "summary_prefix": f"best_{sanitized}",
+        }
+    return best_trackers
+
+
+def serialize_best_trackers(best_trackers: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    serialized: dict[str, dict[str, Any]] = {}
+    for metric_key, tracker in best_trackers.items():
+        serialized[metric_key] = {
+            "score": float(tracker["score"]),
+            "epoch": int(tracker["epoch"]),
+            "metrics": {key: float(value) for key, value in dict(tracker["metrics"]).items()},
+            "checkpoint_name": str(tracker["checkpoint_name"]),
+            "visual_tag": str(tracker["visual_tag"]),
+            "summary_prefix": str(tracker["summary_prefix"]),
+        }
+    return serialized
+
+
+def restore_trackers_from_summary(
+    summary_path: Path,
+    best_trackers: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], float, int, dict[str, float], list[dict[str, Any]]]:
+    worst_score = float("inf")
+    worst_epoch = 0
+    worst_metrics: dict[str, float] = {}
+    history: list[dict[str, Any]] = []
+    if not summary_path.exists():
+        return best_trackers, worst_score, worst_epoch, worst_metrics, history
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    history = list(summary.get("history", []))
+    for metric_key, tracker in best_trackers.items():
+        sanitized = sanitize_metric_key(metric_key)
+        summary_prefix = str(tracker["summary_prefix"])
+        tracker["score"] = float(summary.get(summary_prefix, -1.0))
+        tracker["epoch"] = int(summary.get(f"{summary_prefix}_epoch", 0))
+        tracker_metrics = {}
+        for key, value in summary.items():
+            if key in {summary_prefix, f"{summary_prefix}_epoch"}:
+                continue
+            prefix = f"{summary_prefix}_"
+            if not str(key).startswith(prefix):
+                continue
+            metric_name = str(key)[len(prefix) :]
+            if metric_name == "epoch":
+                continue
+            if isinstance(value, (int, float)):
+                tracker_metrics[metric_name] = float(value)
+        tracker["metrics"] = tracker_metrics
+        tracker["visuals"] = []
+        tracker["checkpoint_name"] = "best_model.pth" if metric_key == "mean_fg_iou" else f"best_model_{sanitized}.pth"
+        suffix = "epoch" if metric_key == "mean_fg_iou" else f"{sanitized}_epoch"
+        tracker["visual_tag"] = f"best_{suffix}"
+        tracker["summary_prefix"] = summary_prefix
+
+    worst_score = float(summary.get("worst_mean_fg_iou", float("inf")))
+    worst_epoch = int(summary.get("worst_epoch", 0))
+    for key, value in summary.items():
+        if key in {"worst_epoch", "worst_mean_fg_iou"}:
+            continue
+        if not str(key).startswith("worst_"):
+            continue
+        metric_name = str(key)[len("worst_") :]
+        if isinstance(value, (int, float)):
+            worst_metrics[metric_name] = float(value)
+    return best_trackers, worst_score, worst_epoch, worst_metrics, history
+
+
+def restore_trackers_from_checkpoint(
+    saved_trackers: dict[str, Any],
+    best_trackers: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    for metric_key, tracker in best_trackers.items():
+        loaded = dict(saved_trackers.get(metric_key, {}))
+        if not loaded:
+            continue
+        tracker["score"] = float(loaded.get("score", tracker["score"]))
+        tracker["epoch"] = int(loaded.get("epoch", tracker["epoch"]))
+        tracker["metrics"] = {
+            key: float(value) for key, value in dict(loaded.get("metrics", {})).items() if isinstance(value, (int, float))
+        }
+        tracker["visuals"] = []
+    return best_trackers
 
 
 def get_shape_prior_tensor(model: nn.Module) -> torch.Tensor:
@@ -533,11 +642,13 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None,
     ce_loss: nn.Module,
     dice_loss: nn.Module,
+    bdl_loss: nn.Module,
     device: torch.device,
     num_classes: int,
     ignore_index: int,
     ce_lambda: float,
     dice_lambda: float,
+    bdl_lambda: float,
     prior_diversity_lambda: float,
     max_batches: int,
     collect_visuals: int = 0,
@@ -553,6 +664,7 @@ def run_epoch(
         "loss": 0.0,
         "loss_ce": 0.0,
         "loss_dice": 0.0,
+        "loss_bdl": 0.0,
         "loss_prior": 0.0,
     }
     true_positive = torch.zeros(int(num_classes), dtype=torch.float64)
@@ -585,8 +697,12 @@ def run_epoch(
             logits = model(images)
             loss_ce = ce_loss(logits, labels)
             loss_dice = dice_loss(logits, labels)
+            if float(bdl_lambda) > 0.0:
+                loss_bdl = bdl_lambda * bdl_loss(logits, labels)
+            else:
+                loss_bdl = logits.new_tensor(0.0)
             loss_prior = prior_diversity_lambda * prior_diversity_loss(get_shape_prior_tensor(model))
-            loss = ce_lambda * loss_ce + dice_lambda * loss_dice + loss_prior
+            loss = ce_lambda * loss_ce + dice_lambda * loss_dice + loss_bdl + loss_prior
             if is_train:
                 loss.backward()
                 optimizer.step()
@@ -594,6 +710,7 @@ def run_epoch(
         losses["loss"] += float(loss.item())
         losses["loss_ce"] += float(loss_ce.item())
         losses["loss_dice"] += float(loss_dice.item())
+        losses["loss_bdl"] += float(loss_bdl.item())
         losses["loss_prior"] += float(loss_prior.item())
         update_confusion_stats(
             true_positive=true_positive,
@@ -762,6 +879,15 @@ def main():
         include_background=False,
         class_weights=dice_weight_tensor,
     )
+    bdl_weight_tensor = dice_weight_tensor if dice_weight_tensor is not None else weight_tensor
+    bdl_loss = BoundaryLoss(
+        num_classes=int(args.num_classes),
+        ignore_index=int(args.ignore_index),
+        include_background=False,
+        theta0=int(args.bdl_theta0),
+        theta=int(args.bdl_theta),
+        class_weights=bdl_weight_tensor,
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
     scheduler = None
     scheduler_name = str(args.scheduler).strip().lower()
@@ -814,6 +940,12 @@ def main():
     logger.info(f"CE weights: {class_weights}")
     logger.info(f"Dice weights: {dice_weights}")
     logger.info(
+        "BDL: lambda=%.4f theta0=%d theta=%d",
+        float(args.bdl_lambda),
+        int(args.bdl_theta0),
+        int(args.bdl_theta),
+    )
+    logger.info(
         "W&B: use_wandb=%d project=%s mode=%s run_name=%s",
         int(args.use_wandb),
         args.wandb_project,
@@ -828,20 +960,7 @@ def main():
     if len(fg_suffixes) > 1:
         aux_best_metrics.append(f"iou_{fg_suffixes[1]}")
     tracked_best_metrics = [primary_metric, *aux_best_metrics]
-    best_trackers: dict[str, dict[str, Any]] = {}
-    for metric_key in tracked_best_metrics:
-        sanitized = sanitize_metric_key(metric_key)
-        suffix = "epoch" if metric_key == primary_metric else f"{sanitized}_epoch"
-        checkpoint_name = "best_model.pth" if metric_key == primary_metric else f"best_model_{sanitized}.pth"
-        best_trackers[metric_key] = {
-            "score": -1.0,
-            "epoch": 0,
-            "metrics": {},
-            "visuals": [],
-            "checkpoint_name": checkpoint_name,
-            "visual_tag": f"best_{suffix}",
-            "summary_prefix": f"best_{sanitized}",
-        }
+    best_trackers = build_best_trackers(tracked_best_metrics=tracked_best_metrics, primary_metric=primary_metric)
     worst_score = float("inf")
     worst_epoch = 0
     worst_metrics: dict[str, float] = {}
@@ -849,9 +968,55 @@ def main():
     history = []
     training_start_time = time.perf_counter()
     class_colors = get_class_colors(int(args.num_classes))
+    start_epoch = 1
+    resume_path = Path(str(args.resume)).expanduser() if str(args.resume).strip() else None
+
+    if resume_path is not None:
+        if not resume_path.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
+        checkpoint = torch.load(resume_path, map_location=device)
+        model.load_state_dict(checkpoint["model"])
+        if "optimizer" in checkpoint and checkpoint["optimizer"] is not None:
+            optimizer.load_state_dict(checkpoint["optimizer"])
+        loaded_epoch = int(checkpoint.get("epoch", 0))
+        start_epoch = loaded_epoch + 1
+
+        if scheduler is not None:
+            scheduler_state = checkpoint.get("scheduler")
+            if scheduler_state is not None:
+                scheduler.load_state_dict(scheduler_state)
+            elif loaded_epoch > 0:
+                scheduler.step(loaded_epoch)
+
+        if "best_trackers" in checkpoint:
+            best_trackers = restore_trackers_from_checkpoint(
+                saved_trackers=dict(checkpoint.get("best_trackers", {})),
+                best_trackers=best_trackers,
+            )
+            loaded_worst = dict(checkpoint.get("worst_tracker", {}))
+            if loaded_worst:
+                worst_score = float(loaded_worst.get("score", worst_score))
+                worst_epoch = int(loaded_worst.get("epoch", worst_epoch))
+                worst_metrics = {
+                    key: float(value)
+                    for key, value in dict(loaded_worst.get("metrics", {})).items()
+                    if isinstance(value, (int, float))
+                }
+            history = list(checkpoint.get("history", []))
+        else:
+            best_trackers, worst_score, worst_epoch, worst_metrics, history = restore_trackers_from_summary(
+                summary_path=resume_path.parent / "history.json",
+                best_trackers=best_trackers,
+            )
+
+        if start_epoch > int(args.epochs):
+            raise ValueError(
+                f"Resume checkpoint is already at epoch {loaded_epoch}, which is >= requested epochs {int(args.epochs)}."
+            )
+        logger.info("Resume: loaded %s (epoch %d -> start at %d)", str(resume_path), loaded_epoch, start_epoch)
 
     try:
-        for epoch in range(1, int(args.epochs) + 1):
+        for epoch in range(start_epoch, int(args.epochs) + 1):
             epoch_start_time = time.perf_counter()
             train_stats, _ = run_epoch(
                 model=model,
@@ -859,11 +1024,13 @@ def main():
                 optimizer=optimizer,
                 ce_loss=ce_loss,
                 dice_loss=dice_loss,
+                bdl_loss=bdl_loss,
                 device=device,
                 num_classes=int(args.num_classes),
                 ignore_index=int(args.ignore_index),
                 ce_lambda=float(args.ce_lambda),
                 dice_lambda=float(args.dice_lambda),
+                bdl_lambda=float(args.bdl_lambda),
                 prior_diversity_lambda=float(args.prior_diversity_lambda),
                 max_batches=int(args.max_train_batches),
                 collect_visuals=0,
@@ -884,11 +1051,13 @@ def main():
                 optimizer=None,
                 ce_loss=ce_loss,
                 dice_loss=dice_loss,
+                bdl_loss=bdl_loss,
                 device=device,
                 num_classes=int(args.num_classes),
                 ignore_index=int(args.ignore_index),
                 ce_lambda=float(args.ce_lambda),
                 dice_lambda=float(args.dice_lambda),
+                bdl_lambda=float(args.bdl_lambda),
                 prior_diversity_lambda=float(args.prior_diversity_lambda),
                 max_batches=int(args.max_val_batches),
                 collect_visuals=collect_visuals,
@@ -945,16 +1114,7 @@ def main():
             history.append(record)
 
             model_state = model.module.state_dict() if isinstance(model, nn.DataParallel) else model.state_dict()
-            payload = {
-                "epoch": epoch,
-                "model": model_state,
-                "optimizer": optimizer.state_dict(),
-                "args": config_dump,
-                "val_mean_fg_iou": float(val_stats["mean_fg_iou"]),
-                **{f"val_{metric_key}": float(val_stats.get(metric_key, 0.0)) for metric_key in tracked_best_metrics},
-            }
-            torch.save(payload, out_dir / "last_model.pth")
-
+            updated_best_metrics = []
             for metric_key, tracker in best_trackers.items():
                 current_score = float(val_stats.get(metric_key, 0.0))
                 is_best_for_metric = current_score > float(tracker["score"])
@@ -964,7 +1124,7 @@ def main():
                 tracker["epoch"] = epoch
                 tracker["metrics"] = {key: float(value) for key, value in val_stats.items()}
                 tracker["visuals"] = list(val_visuals)
-                torch.save(payload, out_dir / str(tracker["checkpoint_name"]))
+                updated_best_metrics.append(metric_key)
                 if bool(args.save_epoch_visuals) and tracker["visuals"]:
                     save_epoch_visuals(
                         out_dir=out_dir,
@@ -984,7 +1144,6 @@ def main():
                 worst_epoch = epoch
                 worst_metrics = {key: float(value) for key, value in val_stats.items()}
                 worst_visuals = list(val_visuals)
-                torch.save(payload, out_dir / "worst_model.pth")
                 if bool(args.save_epoch_visuals) and worst_visuals:
                     save_epoch_visuals(
                         out_dir=out_dir,
@@ -997,6 +1156,29 @@ def main():
                         ignore_index=int(args.ignore_index),
                         class_colors=class_colors,
                     )
+
+            payload = {
+                "epoch": epoch,
+                "model": model_state,
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict() if scheduler is not None else None,
+                "args": config_dump,
+                "val_mean_fg_iou": float(val_stats["mean_fg_iou"]),
+                **{f"val_{metric_key}": float(val_stats.get(metric_key, 0.0)) for metric_key in tracked_best_metrics},
+                "best_trackers": serialize_best_trackers(best_trackers),
+                "worst_tracker": {
+                    "score": float(worst_score),
+                    "epoch": int(worst_epoch),
+                    "metrics": {key: float(value) for key, value in worst_metrics.items()},
+                },
+                "history": history,
+            }
+            torch.save(payload, out_dir / "last_model.pth")
+            for metric_key in updated_best_metrics:
+                tracker = best_trackers[metric_key]
+                torch.save(payload, out_dir / str(tracker["checkpoint_name"]))
+            if is_worst:
+                torch.save(payload, out_dir / "worst_model.pth")
 
             if wandb_run is not None:
                 primary_best = best_trackers[primary_metric]
